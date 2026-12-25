@@ -1,1 +1,1154 @@
-Car
+"""Local, Persian-language vehicle log and trip calculator."""
+from contextlib import closing
+from dataclasses import dataclass
+import csv
+from datetime import date, datetime, timezone
+from decimal import Decimal, localcontext
+from io import BytesIO, StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import os
+import re
+import secrets
+import sqlite3
+
+from flask import Flask, Response, abort, flash, redirect, render_template, request, send_file, session, url_for
+from jinja2 import DictLoader
+from werkzeug.wsgi import get_host
+
+from car_diag import DiagnosticError, read_snapshot
+
+DIGITS = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫', '01234567890123456789.')
+SEARCH_TRANSLATION = {**DIGITS, **str.maketrans('يك\u200c', 'یک ')}
+HISTORY_PAGE_SIZE = 25
+QUICK_HISTORY_LIMIT = 12
+REMINDER_SOON_DAYS = 14
+REMINDER_SOON_KM = 500
+REMINDER_LABELS = ('موعد رسیده', 'نزدیک به موعد', 'موعد آینده')
+ODOMETER_KIND = 'odometer'
+ODOMETER_TITLE = 'قرائت کیلومترشمار'
+EXPENSE_KINDS = {'service': 'سرویس', 'repair': 'تعمیر', 'fuel': 'سوخت‌گیری', 'charge': 'شارژ', 'other': 'متفرقه'}
+KINDS = {**EXPENSE_KINDS, ODOMETER_KIND: ODOMETER_TITLE}
+ENERGY_UNITS = {'fuel': 'لیتر', 'charge': 'کیلووات‌ساعت'}
+CONSUMPTION_LIMIT = 12
+ACTIVE_ENERGY = "trashed_at IS NULL AND kind IN ('fuel', 'charge')"
+ACTIVE_ODOMETER = "trashed_at IS NULL AND kind = 'odometer'"
+MILEAGE_LIMIT = 12
+
+
+def number(raw: str, label: str, decimal: bool = False) -> Decimal:
+    text = raw.strip().translate(DIGITS)
+    pattern = r'[0-9]{1,12}(?:\.[0-9]{1,3})?' if decimal else r'[0-9]{1,12}'
+    if not re.fullmatch(pattern, text):
+        raise ValueError(f'{label} را به‌صورت عدد غیرمنفی و بدون جداکنندهٔ هزارگان وارد کن.')
+    return Decimal(text)
+
+
+def calendar_date(raw: str) -> str:
+    text = raw.strip().translate(DIGITS)
+    if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', text):
+        raise ValueError('تاریخ میلادی را با قالب YYYY-MM-DD وارد کن.')
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        raise ValueError('تاریخ میلادی واردشده معتبر نیست.') from None
+
+
+def service_fields(get, today):
+    day = calendar_date(get('day'))
+    if day > today:
+        raise ValueError('تاریخ انجام نباید در آینده باشد.')
+    odo = int(number(get('odo'), 'کیلومتر خودرو'))
+    due_day = calendar_date(get('due_day')) if get('due_day') else None
+    due_odo = int(number(get('due_odo'), 'کیلومتر سرویس بعدی')) if get('due_odo') else None
+    if (due_day is not None and due_day <= day) or (due_odo is not None and due_odo <= odo):
+        raise ValueError('موعد بعدی باید بعد از تاریخ یا کیلومتر همین سرویس باشد.')
+    return day, odo, due_day, due_odo
+
+
+def search_key(text: str) -> str:
+    """Match common Persian/Arabic spelling and spacing variants."""
+    return ' '.join(text.translate(SEARCH_TRANSLATION).casefold().split())
+
+
+def spreadsheet_text(text: str) -> str:
+    """Keep user-entered titles from becoming formulas in spreadsheet apps."""
+    return "'" + text if text.lstrip().startswith(('=', '+', '-', '@', '＝', '＋', '－', '＠')) else text
+
+
+def record_filters(params):
+    query = params.get('q', '').strip()
+    kind = params.get('kind', '')
+    month = params.get('month', '').strip().translate(DIGITS)
+    from_day = params.get('from_day', '').strip().translate(DIGITS)
+    to_day = params.get('to_day', '').strip().translate(DIGITS)
+    error = None
+    if len(query) > 100 or (kind and kind not in KINDS):
+        error = 'نوع سابقه را از فهرست انتخاب کن و متن جست‌وجو را حداکثر ۱۰۰ نویسه وارد کن.'
+    if month:
+        try:
+            calendar_date(f'{month}-01')
+        except ValueError:
+            error = 'ماه میلادی را با قالب YYYY-MM وارد کن؛ مثلاً 2026-12.'
+    if from_day or to_day:
+        try:
+            if from_day:
+                calendar_date(from_day)
+            if to_day:
+                calendar_date(to_day)
+        except ValueError:
+            error = 'تاریخ شروع و پایان را به‌صورت تاریخ معتبر میلادی وارد کن.'
+        else:
+            if from_day and to_day and from_day > to_day:
+                error = 'تاریخ شروع نباید بعد از تاریخ پایان باشد.'
+    fields = (('q', query), ('kind', kind), ('month', month), ('from_day', from_day), ('to_day', to_day))
+    return {name: value for name, value in fields if value}, error
+
+
+def record_predicate(db, filters):
+    conditions, params = ['trashed_at IS NULL'], []
+    if kind := filters.get('kind'):
+        conditions.append('kind = ?')
+        params.append(kind)
+    lower, upper = filters.get('from_day'), filters.get('to_day')
+    if month := filters.get('month'):
+        lower = max(lower or '', month + '-01')
+        upper = min(upper or '9999-12-31', month + '-31')
+    if lower:
+        conditions.append('day >= ?')
+        params.append(lower)
+    if upper:
+        conditions.append('day <= ?')
+        params.append(upper)
+    if key := search_key(filters.get('q', '')):
+        db.create_function('car_search_key', 1, search_key, deterministic=True)
+        conditions.append('instr(car_search_key(title), ?) > 0')
+        params.append(key)
+    return ' AND '.join(conditions), params
+
+
+# Split the integer sum to keep it exact even when the combined total exceeds SQLite's int64.
+COST_SUM = 'COALESCE(SUM(cost / 1000000), 0), COALESCE(SUM(cost % 1000000), 0)'
+
+
+def join_cost(major, minor):
+    return major * 1_000_000 + minor
+
+
+def history_page(db, filters, requested):
+    predicate, params = record_predicate(db, filters)
+    category = {kind: [0, 0] for kind in EXPENSE_KINDS}
+    count = subtotal = 0
+    for kind, quantity, major, minor in db.execute(
+            f'SELECT kind, COUNT(*), {COST_SUM} FROM entries WHERE {predicate} GROUP BY kind', params):
+        cost = join_cost(major, minor)
+        count += quantity
+        subtotal += cost
+        if kind in category:
+            category[kind] = [quantity, cost]
+    page_count = max(1, (count + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
+    page = min(requested, page_count)
+    rows = db.execute(f'''SELECT id, day, kind, title, cost, odo, amount, due_day, due_odo, reference
+                          FROM entries WHERE {predicate} ORDER BY day DESC, id DESC LIMIT ? OFFSET ?''',
+                      (*params, HISTORY_PAGE_SIZE, (page - 1) * HISTORY_PAGE_SIZE)).fetchall() if count else []
+    return rows, count, subtotal, category, page, page_count
+
+
+def quick_position(params):
+    filters, error = mileage_filters(params)
+    cursor = None
+    direction = params.get('direction', '')
+    day, entry_id = params.get('day', ''), params.get('entry', '')
+    if not error and (direction or day or entry_id):
+        try:
+            if direction not in ('older', 'newer') or not re.fullmatch(r'[0-9]{1,19}', entry_id):
+                raise ValueError
+            entry_id = int(entry_id)
+            if not 1 <= entry_id <= 2**63 - 1:
+                raise ValueError
+            cursor = calendar_date(day), entry_id
+        except ValueError:
+            error = 'نشانی این صفحه معتبر نیست؛ از تازه‌ترین سوابق شروع کن.'
+    return filters, direction, cursor, error
+
+
+def quick_history_rows(db, filters, direction='', cursor=None, limit=QUICK_HISTORY_LIMIT + 1):
+    """Read bounded ranges, including when many records share the cursor's date."""
+    predicate, args = record_predicate(db, filters)
+    order, operator = ('ASC', '>') if direction == 'newer' else ('DESC', '<')
+
+    def fetch(bounds, extra, count):
+        return db.execute(f'''SELECT id, day, kind, title, cost, odo FROM entries
+            WHERE {predicate}{bounds} ORDER BY day {order}, id {order} LIMIT ?''',
+                          (*args, *extra, count)).fetchall()
+
+    if cursor is None:
+        return fetch('', (), limit)
+    # Separate the date and ID ranges so SQLite can seek on both columns for same-day rows.
+    rows = fetch(f' AND day = ? AND id {operator} ?', cursor, limit)
+    if len(rows) < limit:
+        rows.extend(fetch(f' AND day {operator} ?', cursor[:1], limit - len(rows)))
+    return rows
+
+
+def recent_months(today):
+    """Six calendar months, newest first, including months with no records."""
+    current = date.fromisoformat(today)
+    month_index = (current.year - 1) * 12 + current.month - 1
+    totals = {}
+    for index in range(month_index, max(-1, month_index - 6), -1):
+        year, month_zero = divmod(index, 12)
+        totals[f'{year + 1:04d}-{month_zero + 1:02d}'] = [0, 0]
+    return totals
+
+
+def monthly_expenses(db, today):
+    totals = recent_months(today)
+    for month, count, major, minor in db.execute(f'''SELECT substr(day,1,7), COUNT(*), {COST_SUM} FROM entries
+            WHERE trashed_at IS NULL AND day BETWEEN ? AND ? AND kind != ? GROUP BY substr(day,1,7)''',
+            (next(reversed(totals)) + '-01', next(iter(totals)) + '-31', ODOMETER_KIND)):
+        totals[month] = [count, join_cost(major, minor)]
+    return totals
+
+
+def service_reminders(db, today, current_odo):
+    """Latest active service per title (even if its reminder was cleared)."""
+    rows = db.execute('''SELECT e.id, e.title, e.due_day, e.due_odo FROM entries AS e
+        WHERE e.trashed_at IS NULL AND e.kind = 'service' AND (e.due_day IS NOT NULL OR e.due_odo IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM entries AS newer WHERE newer.trashed_at IS NULL
+            AND newer.kind = 'service' AND newer.title = e.title AND newer.day >= e.day
+            AND (newer.day, newer.id) > (e.day, e.id))
+        ORDER BY e.day DESC, e.id DESC''')
+    current_day = date.fromisoformat(today)
+    reminders = []
+    for row in rows:
+        days = (date.fromisoformat(row['due_day']) - current_day).days if row['due_day'] else None
+        km = row['due_odo'] - current_odo if row['due_odo'] is not None else None
+        if days is None and km is None:
+            continue
+        if (days is not None and days <= 0) or (km is not None and km <= 0):
+            priority = 0
+        elif (days is not None and days <= REMINDER_SOON_DAYS) or (km is not None and km <= REMINDER_SOON_KM):
+            priority = 1
+        else:
+            priority = 2
+        reminders.append((row, priority, days, km))
+    reminders.sort(key=lambda item: item[1])
+    return reminders
+
+
+@dataclass(frozen=True, slots=True)
+class ConsumptionInterval:
+    start: str
+    end: str
+    distance: int | None
+    amount: Decimal | None
+    reason: str | None
+
+    @property
+    def rate(self):
+        return self.amount * 100 / self.distance if self.amount is not None else None
+
+
+class EnergyTracker:
+    """One kind at a time: include the end fill, not the start fill."""
+    def __init__(self):
+        self.start = None
+        self.last_odo = 0
+        self.amount = Decimal(0)
+        self.reason = None
+
+    def add(self, day, odo, amount, reference):
+        closed = None
+        if self.start is not None:
+            start_day, start_odo = self.start
+            if odo < self.last_odo:
+                self.reason = 'کیلومترشمار در میانه یا انتهای بازه کاهش یافته است.'
+            elif amount is None:
+                self.reason = self.reason or 'مقدار سوخت یا شارژ در یکی از ثبت‌های بازه وارد نشده است.'
+            else:
+                self.amount += amount
+            if reference:
+                distance = odo - start_odo
+                reason = self.reason or ('مسافت بین دو نقطهٔ مرجع صفر است.' if not distance else None)
+                closed = ConsumptionInterval(start_day, day, distance if reason is None else None,
+                                             self.amount if reason is None else None, reason)
+        if reference:
+            self.start = day, odo
+            self.amount = Decimal(0)
+            self.reason = None
+        self.last_odo = odo
+        return closed
+
+
+def energy_stats(db):
+    """Stream only energy rows, retaining exact totals and one interval per kind."""
+    totals, latest = {}, {}
+    for kind in ENERGY_UNITS:
+        tracker = EnergyTracker()
+        total = Decimal(0)
+        for day, odo, raw, reference in db.execute(f'''SELECT day, odo, amount, reference FROM entries
+                WHERE {ACTIVE_ENERGY} AND kind = ? ORDER BY day, id''', (kind,)):
+            amount = Decimal(raw) if raw else None
+            if amount is not None:
+                total += amount
+            if interval := tracker.add(day, odo, amount, reference):
+                latest[kind] = interval
+        totals[kind] = total
+    return totals['fuel'], totals['charge'], latest
+
+
+def consumption_history(path, kind):
+    """Read from the earliest displayed marker to the most recent closed marker."""
+    with closing(sqlite3.connect(path)) as db:
+        db.execute('BEGIN')
+        markers = db.execute(f'''SELECT day, id FROM entries WHERE {ACTIVE_ENERGY} AND kind = ?
+            AND reference = 1 ORDER BY day DESC, id DESC LIMIT ?''', (kind, CONSUMPTION_LIMIT + 1)).fetchall()
+        if len(markers) < 2:
+            return []
+        tracker, intervals = EnergyTracker(), []
+        for day, odo, raw, reference in db.execute(f'''SELECT day, odo, amount, reference FROM entries
+                WHERE {ACTIVE_ENERGY} AND kind = ? AND (day, id) >= (?, ?) AND (day, id) <= (?, ?)
+                ORDER BY day, id''', (kind, *markers[-1], *markers[0])):
+            if interval := tracker.add(day, odo, Decimal(raw) if raw else None, reference):
+                intervals.append(interval)
+        return intervals[::-1]
+
+
+def consumption_csv(kind, intervals):
+    unit = ENERGY_UNITS[kind]
+    output = StringIO(newline='')
+    writer = csv.writer(output)
+    writer.writerow(['شروع میلادی', 'پایان میلادی', 'مسافت (کیلومتر)', f'مقدار ({unit})',
+                     f'مصرف ({unit} در ۱۰۰ کیلومتر)', 'وضعیت'])
+    for item in intervals:
+        rate = item.rate
+        writer.writerow([item.start, item.end, item.distance, item.amount,
+                         f'{rate:.3f}' if rate is not None else None, item.reason or 'قابل محاسبه'])
+    return output.getvalue().encode('utf-8-sig')
+
+
+@dataclass(frozen=True)
+class MileageInterval:
+    start_id: int
+    start: str
+    start_odo: int
+    end_id: int
+    end: str
+    end_odo: int
+    expense_count: int = 0
+    recorded_cost: int = 0
+
+    @property
+    def cost_per_km(self):
+        distance = self.distance
+        return Decimal(self.recorded_cost) / distance if self.expense_count and distance else None
+
+    @property
+    def days(self):
+        return (date.fromisoformat(self.end) - date.fromisoformat(self.start)).days
+
+    @property
+    def distance(self):
+        return self.end_odo - self.start_odo if self.end_odo >= self.start_odo else None
+
+    @property
+    def daily(self):
+        return Decimal(self.distance) / self.days if self.days and self.distance is not None else None
+
+    @property
+    def status(self):
+        if self.distance is None:
+            return 'عدد کیلومترشمار کاهش یافته؛ مسافت محاسبه نشد.'
+        if not self.days:
+            return 'ثبت‌ها هم‌روزند؛ میانگین روزانه محاسبه نشد.'
+        return 'قابل محاسبه'
+
+
+def mileage_filters(params):
+    return record_filters({key: params.get(key, '') for key in ('from_day', 'to_day')})
+
+
+def mileage_expenses(db, earlier, later):
+    start_id, start, _ = earlier
+    end_id, end, _ = later
+    # Same-day ranges can seek directly to their lower ID in entries_active_day.
+    if start == end:
+        bounds, args = 'day = ? AND id > ? AND id < ?', (start, start_id, end_id)
+    else:
+        bounds, args = '(day, id) > (?, ?) AND (day, id) < (?, ?)', (start, start_id, end, end_id)
+    kinds = ','.join('?' for _ in EXPENSE_KINDS)
+    count, major, minor = db.execute(f'''SELECT COUNT(*), {COST_SUM} FROM entries
+        WHERE trashed_at IS NULL AND {bounds} AND kind IN ({kinds})''', (*args, *EXPENSE_KINDS)).fetchone()
+    return count, major * 1_000_000 + minor
+
+
+def mileage_history(path, filters, with_costs=False):
+    conditions, args = [ACTIVE_ODOMETER], []
+    for key, condition in (('from_day', 'day >= ?'), ('to_day', 'day <= ?')):
+        if boundary := filters.get(key):
+            conditions.append(condition)
+            args.append(boundary)
+    predicate = ' AND '.join(conditions)
+    with closing(sqlite3.connect(path)) as db:
+        # Keep the readings and all optional subtotals in the same snapshot.
+        if with_costs:
+            db.execute('BEGIN')
+        rows = db.execute(f'''SELECT id, day, odo FROM entries WHERE {predicate}
+            ORDER BY day DESC, id DESC LIMIT ?''', (*args, MILEAGE_LIMIT + 1)).fetchall()
+        return [MileageInterval(*earlier, *later, *(mileage_expenses(db, earlier, later) if with_costs else ()))
+                for later, earlier in zip(rows, rows[1:])]
+
+
+def mileage_csv(intervals, with_costs=False):
+    output = StringIO(newline='')
+    writer = csv.writer(output)
+    columns = ['شروع میلادی', 'پایان میلادی', 'کیلومترشمار شروع', 'کیلومترشمار پایان',
+               'اختلاف روز تقویمی', 'مسافت (کیلومتر)', 'میانگین (کیلومتر در روز)', 'وضعیت']
+    if with_costs:
+        columns.extend(['تعداد ثبت هزینه', 'جمع هزینهٔ ثبت‌شده (تومان)', 'هزینهٔ ثبت‌شده (تومان در کیلومتر)'])
+    writer.writerow(columns)
+    for item in intervals:
+        daily = item.daily
+        row = [item.start, item.end, item.start_odo, item.end_odo, item.days, item.distance,
+               f'{daily:.2f}' if daily is not None else None, item.status]
+        if with_costs:
+            rate = item.cost_per_km
+            row.extend([item.expense_count, item.recorded_cost if item.expense_count else None,
+                        f'{rate:.2f}' if rate is not None else None])
+        writer.writerow(row)
+    return output.getvalue().encode('utf-8-sig')
+
+
+def csv_report(path: Path, filters=None):
+    """Yield small UTF-8 chunks from a single consistent SQLite query."""
+    output = StringIO(newline='')
+    writer = csv.writer(output)
+    writer.writerow(['تاریخ میلادی', 'نوع ثبت', 'شرح', 'هزینه (تومان)', 'کیلومتر خودرو',
+                     'سوخت (لیتر)', 'شارژ (کیلووات‌ساعت)', 'تاریخ سرویس بعدی', 'کیلومتر سرویس بعدی', 'نقطهٔ مرجع مصرف'])
+    with closing(sqlite3.connect(path)) as db:
+        predicate, params = record_predicate(db, filters or {})
+        rows = db.execute(f'''SELECT day, kind, title, cost, odo, amount, due_day, due_odo, reference
+                              FROM entries WHERE {predicate} ORDER BY day DESC, id DESC''', params)
+        yield output.getvalue().encode('utf-8-sig')
+        while batch := rows.fetchmany(128):
+            output.seek(0)
+            output.truncate()
+            for day, kind, title, cost, odo, amount, due_day, due_odo, reference in batch:
+                writer.writerow([day, KINDS[kind], spreadsheet_text(title), '' if kind == ODOMETER_KIND else cost, odo,
+                                 amount if kind == 'fuel' else '', amount if kind == 'charge' else '',
+                                 due_day, due_odo, 'بله' if reference else ''])
+            yield output.getvalue().encode('utf-8')
+
+
+def csv_download(path, filename, filters=None):
+    return Response(csv_report(path, filters), mimetype='text/csv',
+                    headers={'Content-Disposition': f'attachment; filename={filename}'})
+
+
+def report_year(raw, current_year):
+    if raw is None:
+        return current_year
+    text = raw.strip().translate(DIGITS)
+    if not re.fullmatch(r'[0-9]{4}', text) or not 1 <= int(text) <= current_year:
+        raise ValueError('سال میلادی را با چهار رقم وارد کن؛ سال نباید در آینده باشد.')
+    return int(text)
+
+
+def annual_expenses(db, year, cutoff='12-31'):
+    """Aggregate in SQLite; only monthly subtotals cross into Python."""
+    start, end = f'{year:04d}-01-01', f'{year:04d}-{cutoff}'
+    months = {f'{year:04d}-{month:02d}': [0] * (len(EXPENSE_KINDS) + 2) for month in range(1, 13)}
+    columns = {kind: i for i, kind in enumerate(EXPENSE_KINDS, start=1)}
+    for month, kind, count, major, minor in db.execute(f'''SELECT substr(day,1,7), kind, COUNT(*), {COST_SUM}
+            FROM entries WHERE trashed_at IS NULL AND day BETWEEN ? AND ? AND kind != ?
+            GROUP BY substr(day,1,7), kind''', (start, end, ODOMETER_KIND)):
+        if kind in columns:
+            cost = join_cost(major, minor)
+            metrics = months[month]
+            metrics[0] += count
+            metrics[columns[kind]] = cost
+            metrics[-1] += cost
+    totals = tuple(map(sum, zip(*months.values())))
+    return months, totals
+
+
+ANNUAL_COLUMNS = ('تعداد ثبت هزینه', *EXPENSE_KINDS.values(), 'جمع هزینه')
+
+
+def annual_csv(months, totals):
+    output = StringIO(newline='')
+    writer = csv.writer(output)
+    writer.writerow(['ماه میلادی', ANNUAL_COLUMNS[0], *(f'{label} (تومان)' for label in ANNUAL_COLUMNS[1:])])
+    writer.writerows([month, *metrics] for month, metrics in months.items())
+    writer.writerow(['جمع سال', *totals])
+    return output.getvalue().encode('utf-8-sig')
+
+
+def write_backup(path: Path, snapshot: Path) -> None:
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(snapshot)) as target:
+        source.backup(target)
+
+
+def backup_download(path, filename):
+    directory = TemporaryDirectory()
+    try:
+        snapshot = Path(directory.name) / 'snapshot.sqlite3'
+        write_backup(path, snapshot)
+        response = send_file(snapshot, as_attachment=True, download_name=filename,
+                             mimetype='application/octet-stream', conditional=False, etag=False)
+        # Let Response.close close the file before removing the directory (also on Windows).
+        response.direct_passthrough = False
+        response.call_on_close(directory.cleanup)
+        return response
+    except BaseException:
+        directory.cleanup()
+        raise
+
+
+def requested_page_number():
+    raw = request.args.get('page', '').translate(DIGITS)
+    return max(1, int(raw)) if re.fullmatch(r'[0-9]{1,18}', raw) else 1
+
+
+def create_app(db_path: Path | None = None) -> Flask:
+    app = Flask(__name__)
+    app.jinja_loader = DictLoader({'dashboard.html': PAGE, 'trash.html': TRASH_PAGE,
+                                   'renew.html': RENEW_PAGE, 'annual.html': ANNUAL_PAGE,
+                                   'consumption.html': CONSUMPTION_PAGE, 'mileage.html': MILEAGE_PAGE,
+                                   'quick-history.html': QUICK_HISTORY_PAGE, 'cards.html': CARD_TEMPLATE,
+                                   'dashboard-style.html': DASHBOARD_STYLE})
+    app.config.update(SECRET_KEY=secrets.token_hex(32), SESSION_COOKIE_SAMESITE='Strict', MAX_CONTENT_LENGTH=16_384)
+    obd_port = os.environ.get('CAR_OBD_PORT', '').strip()
+    path = db_path if db_path is not None else Path(os.environ.get('CAR_DB', Path.home() / 'car_log.sqlite3'))
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('''CREATE TABLE IF NOT EXISTS entries (
+            id INTEGER PRIMARY KEY, day TEXT NOT NULL, kind TEXT NOT NULL,
+            title TEXT NOT NULL, cost INTEGER NOT NULL, odo INTEGER NOT NULL,
+            amount TEXT, due_day TEXT, due_odo INTEGER,
+            reference INTEGER NOT NULL DEFAULT 0 CHECK (reference IN (0,1)), trashed_at TEXT)''')
+        columns = {col[1] for col in db.execute('PRAGMA table_info(entries)')}
+        if 'reference' not in columns:
+            db.execute('ALTER TABLE entries ADD COLUMN reference INTEGER NOT NULL DEFAULT 0 CHECK (reference IN (0,1))')
+        if 'trashed_at' not in columns:
+            db.execute('ALTER TABLE entries ADD COLUMN trashed_at TEXT')
+        db.execute('CREATE INDEX IF NOT EXISTS entries_active_day ON entries(day DESC, id DESC) WHERE trashed_at IS NULL')
+        db.execute('CREATE INDEX IF NOT EXISTS entries_trash_order ON entries(trashed_at DESC, id DESC) WHERE trashed_at IS NOT NULL')
+        db.execute("CREATE INDEX IF NOT EXISTS entries_active_service ON entries(title, day, id) WHERE trashed_at IS NULL AND kind='service'")
+        db.execute(f'CREATE INDEX IF NOT EXISTS entries_active_energy ON entries(kind, day, id) WHERE {ACTIVE_ENERGY}')
+        db.execute(f'CREATE INDEX IF NOT EXISTS entries_active_odometer ON entries(day, id, odo) WHERE {ACTIVE_ODOMETER}')
+
+    @app.before_request
+    def check_host() -> None:
+        get_host(request.environ, trusted_hosts=['localhost', '127.0.0.1', '[::1]'])
+
+    @app.after_request
+    def headers(response):
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        return response
+
+    def check_csrf():
+        token = session.get('csrf')
+        if not token or not secrets.compare_digest(request.form.get('csrf', '').encode(), token.encode()):
+            abort(403)
+
+    @app.post('/export/<kind>')
+    def export(kind: str):
+        check_csrf()
+        stamp = date.today().isoformat()
+        if kind == 'csv':
+            return csv_download(path, f'car-report-{stamp}.csv')
+        elif kind == 'filtered-csv':
+            filters, error = record_filters(request.form)
+            if error or not filters:
+                abort(400)
+            return csv_download(path, f'car-report-filtered-{stamp}.csv', filters)
+        elif kind == 'annual-csv':
+            raw_year = request.form.get('year', '')
+            today = date.today()
+            try:
+                year = report_year(raw_year, today.year)
+            except ValueError:
+                abort(400)
+            cutoff = today.isoformat()[5:] if year == today.year else '12-31'
+            with closing(sqlite3.connect(path)) as db:
+                data = annual_csv(*annual_expenses(db, year, cutoff))
+            filename, mimetype = f'car-expenses-{year:04d}.csv', 'text/csv; charset=utf-8'
+        elif kind == 'consumption-csv':
+            selected = request.form.get('kind', '')
+            if selected not in ENERGY_UNITS:
+                abort(400)
+            data = consumption_csv(selected, consumption_history(path, selected))
+            filename, mimetype = f'car-consumption-{selected}-{stamp}.csv', 'text/csv; charset=utf-8'
+        elif kind == 'mileage-csv':
+            filters, error = mileage_filters(request.form)
+            if error:
+                abort(400)
+            with_costs = request.form.get('costs') == '1'
+            data = mileage_csv(mileage_history(path, filters, with_costs), with_costs)
+            prefix = 'car-cost-per-km' if with_costs else 'car-mileage'
+            filename, mimetype = f'{prefix}-{stamp}.csv', 'text/csv; charset=utf-8'
+        elif kind == 'backup':
+            return backup_download(path, f'car-backup-{stamp}.sqlite3')
+        else:
+            abort(404)
+        return send_file(BytesIO(data), as_attachment=True, download_name=filename, mimetype=mimetype)
+
+    @app.get('/reports/annual')
+    def annual_report():
+        token = session.setdefault('csrf', secrets.token_hex(32))
+        today = date.today()
+        current_year = today.year
+        raw_year = request.args.get('year')
+        try:
+            year = report_year(raw_year, current_year)
+        except ValueError as exc:
+            return render_template('annual.html', year_input=raw_year[:40], err=str(exc)), 400
+        compare = year > 1 and request.args.get('compare') == '1'
+        cutoff = today.isoformat()[5:] if year == current_year else '12-31'
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('BEGIN')
+            months, totals = annual_expenses(db, year, cutoff)
+            comparison = None
+            if compare:
+                previous = annual_expenses(db, year - 1, cutoff)[1]
+                comparison = [(label, now, before, now - before) for label, now, before in
+                              zip((*EXPENSE_KINDS.values(), 'جمع هزینه'), totals[1:], previous[1:])]
+        return render_template('annual.html', year=year, year_input=f'{year:04d}', current_year=current_year,
+                               months=months, totals=totals, columns=ANNUAL_COLUMNS, csrf=token,
+                               comparison=comparison, cutoff=cutoff)
+
+    @app.get('/reports/consumption')
+    def consumption_report():
+        selected = request.args.get('kind', 'fuel')
+        if selected not in ENERGY_UNITS:
+            return render_template('consumption.html', err=True), 400
+        token = session.setdefault('csrf', secrets.token_hex(32))
+        return render_template('consumption.html', selected=selected, unit=ENERGY_UNITS[selected],
+                               intervals=consumption_history(path, selected), limit=CONSUMPTION_LIMIT, csrf=token)
+
+    @app.get('/reports/mileage')
+    def mileage_report():
+        filters, error = mileage_filters(request.args)
+        token = session.setdefault('csrf', secrets.token_hex(32))
+        with_costs = request.args.get('costs') == '1'
+        return render_template('mileage.html', filters=filters, err=error, csrf=token, limit=MILEAGE_LIMIT,
+                               with_costs=with_costs,
+                               intervals=[] if error else mileage_history(path, filters, with_costs)), 400 if error else 200
+
+    @app.get('/trash')
+    def trash():
+        token = session.setdefault('csrf', secrets.token_hex(32))
+        with closing(sqlite3.connect(path)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            count = db.execute('SELECT COUNT(*) FROM entries WHERE trashed_at IS NOT NULL').fetchone()[0]
+            page_count = max(1, (count + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
+            page = min(requested_page_number(), page_count)
+            rows = db.execute('''SELECT id, day, title, kind, cost, odo FROM entries WHERE trashed_at IS NOT NULL
+                                 ORDER BY trashed_at DESC, id DESC LIMIT ? OFFSET ?''',
+                              (HISTORY_PAGE_SIZE, (page - 1) * HISTORY_PAGE_SIZE)).fetchall()
+        return render_template('trash.html', rows=rows, csrf=token, kinds=KINDS, odo_kind=ODOMETER_KIND, page=page, page_count=page_count)
+
+    @app.post('/trash/<int:entry_id>/move')
+    def move_to_trash(entry_id: int):
+        return change_trash(entry_id, restoring=False)
+
+    @app.post('/trash/<int:entry_id>/restore')
+    def restore_from_trash(entry_id: int):
+        return change_trash(entry_id, restoring=True)
+
+    def change_trash(entry_id: int, restoring: bool):
+        check_csrf()
+        if not 1 <= entry_id <= 2**63 - 1:
+            abort(404)
+        with closing(sqlite3.connect(path)) as db, db:
+            if restoring:
+                updated = db.execute('UPDATE entries SET trashed_at=NULL WHERE id=? AND trashed_at IS NOT NULL', (entry_id,))
+            else:
+                updated = db.execute('UPDATE entries SET trashed_at=? WHERE id=? AND trashed_at IS NULL',
+                                     (datetime.now(timezone.utc).isoformat(timespec='microseconds'), entry_id))
+            if updated.rowcount != 1:
+                abort(404)
+        flash('سابقه بازیابی شد.' if restoring else 'سابقه به سطل بازیافت منتقل شد.')
+        return redirect(url_for('trash', page=requested_page_number()) if restoring else url_for('trash'), code=303)
+
+    @app.route('/service/<int:entry_id>/renew', methods=['GET', 'POST'])
+    def renew_service(entry_id: int):
+        if request.method == 'POST':
+            check_csrf()
+        if not 1 <= entry_id <= 2**63 - 1:
+            abort(404)
+        token = session.setdefault('csrf', secrets.token_hex(32))
+        today = date.today().isoformat()
+        err = None
+        with closing(sqlite3.connect(path)) as db, db:
+            db.row_factory = sqlite3.Row
+            # Serialize the latest-record check and insert to reject duplicate submissions.
+            db.execute('BEGIN IMMEDIATE' if request.method == 'POST' else 'BEGIN')
+            previous = db.execute('''SELECT * FROM entries WHERE id=? AND trashed_at IS NULL
+                                   AND kind='service' AND (due_day IS NOT NULL OR due_odo IS NOT NULL)''',
+                                  (entry_id,)).fetchone()
+            if previous is None:
+                abort(404)
+            newer = db.execute('''SELECT 1 FROM entries WHERE kind='service' AND title=? AND trashed_at IS NULL
+                                  AND (day, id) > (?, ?) LIMIT 1''',
+                               (previous['title'], previous['day'], entry_id)).fetchone()
+            if not newer and request.method == 'POST':
+                values = request.form
+                try:
+                    day, odo, due_day, due_odo = service_fields(lambda name: values.get(name, '').strip(), today)
+                    cost = int(number(values.get('cost', ''), 'مبلغ'))
+                    if day < previous['day'] or odo < previous['odo']:
+                        raise ValueError('تاریخ و کیلومتر این سرویس نباید کمتر از سرویس قبلی باشد.')
+                except ValueError as exc:
+                    err = str(exc)
+                else:
+                    db.execute('''INSERT INTO entries(day,kind,title,cost,odo,due_day,due_odo)
+                                  VALUES (?,'service',?,?,?,?,?)''',
+                               (day, previous['title'], cost, odo, due_day, due_odo))
+            else:
+                values = {'day': today}
+        if newer:
+            return render_template('renew.html', conflict=True), 409
+        if request.method == 'POST' and err is None:
+            flash('سرویس جدید ثبت شد؛ موعد بعدی هم ذخیره شد.' if due_day is not None or due_odo is not None
+                  else 'سرویس جدید بدون تعیین موعد بعدی ثبت شد.', 'renewal')
+            return redirect(url_for('dashboard', _anchor='reminders'), code=303)
+        return render_template('renew.html', previous=previous, values=values, today=today,
+                               csrf=token, err=err), 400 if err else 200
+
+    @app.get('/quick/history')
+    def quick_history():
+        filters, direction, cursor, error = quick_position(request.args)
+        rows, older, newer = [], None, None
+        edit_args = dict(filters, from_quick='history')
+        if not error:
+            if cursor:
+                edit_args.update(direction=direction, day=cursor[0], entry=cursor[1])
+            with closing(sqlite3.connect(path)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute('BEGIN')
+                batch = quick_history_rows(db, filters, direction, cursor)
+                extra = len(batch) > QUICK_HISTORY_LIMIT
+                rows = batch[:QUICK_HISTORY_LIMIT]
+                if rows:
+                    if direction == 'newer':
+                        rows.reverse()
+                    first = (rows[0]['day'], rows[0]['id'])
+                    last = (rows[-1]['day'], rows[-1]['id'])
+                    has_newer = extra if direction == 'newer' else bool(
+                        cursor and quick_history_rows(db, filters, 'newer', first, 1))
+                    has_older = extra if direction != 'newer' else bool(quick_history_rows(db, filters, 'older', last, 1))
+                    if has_newer:
+                        newer = url_for('quick_history', **filters, direction='newer', day=first[0], entry=first[1], _anchor='cards')
+                    if has_older:
+                        older = url_for('quick_history', **filters, direction='older', day=last[0], entry=last[1], _anchor='cards')
+        return render_template('quick-history.html', filters=filters, error=error, rows=rows, older=older,
+                               newer=newer, cursor=cursor, edit_args=edit_args, kinds=KINDS, odo_kind=ODOMETER_KIND), 400 if error else 200
+
+    @app.route('/quick', methods=['GET', 'POST'], endpoint='quick_view')
+    @app.route('/', methods=['GET', 'POST'])
+    @app.route('/edit/<int:entry_id>', methods=['GET', 'POST'])
+    def dashboard(entry_id: int | None = None):
+        quick = request.endpoint == 'quick_view'
+        origin = request.args.get('from_quick') if entry_id is not None else None
+        from_quick = origin in ('1', 'history')
+        edit_return = url_for('dashboard', _anchor='history')
+        edit_saved_url = url_for('quick_view', _anchor='feedback')
+        if origin == 'history':
+            bounds, direction, cursor, invalid = quick_position(request.args)
+            if invalid:
+                bounds = {}
+            elif cursor:
+                bounds.update(direction=direction, day=cursor[0], entry=cursor[1])
+            edit_return = url_for('quick_history', **bounds, _anchor='cards')
+            edit_saved_url = url_for('quick_history', **bounds, _anchor='feedback')
+        elif from_quick:
+            edit_return = url_for('quick_view', _anchor='recent-heading')
+        token = session.setdefault('csrf', secrets.token_hex(32))
+        err = result = diag = diag_error = None
+        values = request.form if request.method == 'POST' else {}
+        today = date.today().isoformat()
+        with closing(sqlite3.connect(path)) as db:
+            db.row_factory = sqlite3.Row
+            editing = None
+            if entry_id is not None:
+                if not 1 <= entry_id <= 2**63 - 1:
+                    abort(404)
+                editing = db.execute('SELECT * FROM entries WHERE id = ? AND trashed_at IS NULL', (entry_id,)).fetchone()
+                if editing is None:
+                    abort(404)
+                if request.method == 'GET':
+                    values = {key: '' if editing[key] is None else editing[key] for key in editing.keys()}
+                    values['action'] = 'save'
+            if request.method == 'POST':
+                check_csrf()
+                get = lambda name: request.form.get(name, '').strip()
+                if (editing is not None or quick) and get('action') != 'save':
+                    abort(400)
+                try:
+                    if get('action') == 'save':
+                        kind, title = get('kind'), get('title')
+                        reading = kind == ODOMETER_KIND
+                        if editing is not None and reading != (editing['kind'] == ODOMETER_KIND):
+                            raise ValueError('نوع قرائت کیلومترشمار را نمی‌توان به سابقهٔ هزینه تبدیل کرد یا برعکس.')
+                        if reading:
+                            if any(get(name) for name in ('cost', 'amount', 'due_day', 'due_odo', 'reference')):
+                                raise ValueError('برای قرائت کیلومترشمار فقط تاریخ و کیلومتر وارد کن.')
+                            title = ODOMETER_TITLE
+                        elif kind not in EXPENSE_KINDS or not 1 <= len(title) <= 100:
+                            raise ValueError('نوع ثبت و شرح (حداکثر ۱۰۰ نویسه) را بررسی کن.')
+                        day, odo, due_day, due_odo = service_fields(get, today)
+                        cost = 0 if reading else int(number(get('cost'), 'مبلغ'))
+                        amount = str(number(get('amount'), 'مقدار', True)) if get('amount') else None
+                        if amount is not None and (kind not in ('fuel', 'charge') or Decimal(amount) <= 0):
+                            raise ValueError('مقدار مثبت فقط برای سوخت‌گیری یا شارژ ثبت می‌شود.')
+                        if (due_day is not None or due_odo is not None) and kind != 'service':
+                            raise ValueError('یادآوری فقط برای ثبت سرویس است.')
+                        marker = get('reference')
+                        if marker not in ('', '1') or (marker and (kind not in ('fuel', 'charge') or amount is None)):
+                            raise ValueError('نقطهٔ مرجع فقط برای سوخت‌گیری یا شارژ با مقدار ثبت‌شده قابل انتخاب است.')
+                        fields = (day, kind, title, cost, odo, amount, due_day, due_odo, int(bool(marker)))
+                        with db:
+                            if editing is None:
+                                db.execute('INSERT INTO entries(day,kind,title,cost,odo,amount,due_day,due_odo,reference) VALUES (?,?,?,?,?,?,?,?,?)', fields)
+                            else:
+                                updated = db.execute('UPDATE entries SET day=?,kind=?,title=?,cost=?,odo=?,amount=?,due_day=?,due_odo=?,reference=? WHERE id=? AND trashed_at IS NULL',
+                                                     (*fields, entry_id))
+                                if updated.rowcount != 1:
+                                    abort(404)
+                        if quick or from_quick:
+                            flash('تغییرات ذخیره شد.' if from_quick else
+                                  'قرائت کیلومترشمار ثبت شد.' if reading else 'هزینه در دفتر ثبت شد.')
+                            return redirect(edit_saved_url, code=303)
+                        if reading and editing is None:
+                            flash('قرائت کیلومترشمار ثبت شد.')
+                            return redirect(url_for('dashboard', _anchor='odometer'), code=303)
+                        return redirect(url_for('dashboard', _anchor='history') if editing is not None else url_for('dashboard'), code=303)
+                    if get('action') == 'diag':
+                        if not obd_port:
+                            abort(400)
+                        try:
+                            diag = read_snapshot(obd_port)
+                        except DiagnosticError as exc:
+                            diag_error = str(exc)
+                    elif get('action') == 'trip':
+                        if get('unit') not in ('fuel', 'charge'):
+                            raise ValueError('نوع مصرف را انتخاب کن.')
+                        distance = number(get('distance'), 'مسافت', True)
+                        rate = number(get('rate'), 'مصرف', True)
+                        price = number(get('price'), 'قیمت واحد', True)
+                        unit = 'لیتر' if get('unit') == 'fuel' else 'کیلووات‌ساعت'
+                        with localcontext() as ctx:
+                            ctx.prec = 50
+                            used = distance * rate / 100
+                            result = f'مصرف تخمینی: {used:,.3f} {unit}؛ هزینهٔ تخمینی: {used * price:,.2f} تومان'
+                    else:
+                        abort(400)
+                except ValueError as exc:
+                    err = str(exc)
+            if quick:
+                rows = quick_history_rows(db, {}, limit=8)
+                return render_template('dashboard.html', quick=True, rows=rows, editing=None,
+                                       kinds=KINDS, expense_kinds=EXPENSE_KINDS, odo_kind=ODOMETER_KIND,
+                                       csrf=token, today=today, err=err, values=values), 400 if err else 200
+            filters, filter_error = record_filters(request.args if editing is None else {})
+            if editing is None:
+                db.execute('BEGIN')  # Keep the page, counts and reports on one read snapshot.
+                current_odo, major, minor = db.execute(f'''SELECT COALESCE(MAX(odo), 0), {COST_SUM}
+                    FROM entries WHERE trashed_at IS NULL''').fetchone()
+                total = join_cost(major, minor)
+                reminders = service_reminders(db, today, current_odo)
+                fuel, energy, consumption = energy_stats(db)
+                monthly = monthly_expenses(db, today)
+            else:
+                current_odo = total = fuel = energy = 0
+                reminders, consumption, monthly = [], {}, recent_months(today)
+            if editing is None and not filter_error:
+                rows, match_count, subtotal, category_expenses, page, page_count = history_page(db, filters, requested_page_number())
+            else:
+                rows, match_count, subtotal, page, page_count = [], 0, 0, 1, 1
+                category_expenses = {kind: [0, 0] for kind in EXPENSE_KINDS}
+        return render_template('dashboard.html', rows=rows, consumption=consumption,
+                                      cancel_edit=edit_return,
+                                      kinds=KINDS, expense_kinds=EXPENSE_KINDS, odo_kind=ODOMETER_KIND,
+                                      csrf=token, today=today, err=err,
+                                      query=filters.get('q', '')[:100], kind_filter=filters.get('kind', ''), month=filters.get('month', '')[:7],
+                                      from_day=filters.get('from_day', '')[:10], to_day=filters.get('to_day', '')[:10],
+                                      filtered=bool(filters), filter_error=filter_error, subtotal=subtotal,
+                                      match_count=match_count, page=page, page_count=page_count, page_filters=filters,
+                                      monthly=monthly,
+                                      category_expenses=category_expenses,
+                                      result=result, reminders=reminders, reminder_labels=REMINDER_LABELS,
+                                      soon_days=REMINDER_SOON_DAYS, soon_km=REMINDER_SOON_KM,
+                                      odo=current_odo, fuel=fuel,
+                                      energy=energy, total=total, values=values,
+                                      editing=editing, diag_enabled=bool(obd_port), diag=diag, diag_error=diag_error), 400 if err or filter_error else 200
+
+    return app
+
+
+MILEAGE_PAGE = '''<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>گزارش کارکرد خودرو</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#eef4f7;color:#162936;line-height:1.8;margin:0}main{max-width:65rem;margin:auto;padding:1rem}section{background:white;border:1px solid #d5e2e9;border-radius:1rem;padding:1rem}label{display:inline-block}input,button{font:inherit;padding:.35rem;border:1px solid #667b87;border-radius:.4rem}button{background:#075e65;color:white;cursor:pointer}.scroll{overflow-x:auto;margin-block:1rem}table{width:100%;border-collapse:collapse}th,td{text-align:start;padding:.35rem .55rem;border-bottom:1px solid #d5e2e9}thead{background:#eef4f7}bdi{white-space:nowrap}.alert{background:#fff0df;padding:.6rem}
+</style><main><p><a href="{{url_for('dashboard', _anchor='odometer')}}">بازگشت به دفتر خودرو و ثبت کیلومتر</a></p>
+<section><h1>گزارش کارکرد خودرو</h1>
+<p>مسافت از اختلاف دو قرائتِ مستقل کیلومترشمار به دست می‌آید. کیلومترِ ثبت‌شده همراه سرویس، تعمیر یا سوخت‌گیری در این گزارش استفاده نمی‌شود.</p>
+<form method="get" action="{{url_for('mileage_report')}}">
+<label>تاریخ شروع میلادی <input type="date" name="from_day" value="{{filters.get('from_day','')}}"></label>
+<label>تاریخ پایان میلادی <input type="date" name="to_day" value="{{filters.get('to_day','')}}"></label>
+<label><input type="checkbox" name="costs" value="1"{% if with_costs %} checked{% endif %}> هزینه به‌ازای هر کیلومتر</label>
+<button>نمایش گزارش</button> <a href="{{url_for('mileage_report', costs='1' if with_costs else none)}}">پاک‌کردن بازهٔ تاریخ</a></form>
+{% if err %}<p class="alert" role="alert">{{err}}</p>{% else %}
+<p>حداکثر {{limit}} فاصلهٔ اخیر نمایش داده می‌شود. هر دو قرائت باید داخل بازهٔ انتخابی باشند؛ برای روزهای بیرون بازه عددی تخمین زده نمی‌شود. ثبت‌های یک روز به ترتیب ثبت مقایسه می‌شوند.</p>
+{% if with_costs %}<p>فقط هزینه‌های فعالِ ثبت‌شده بین دو قرائت شمرده می‌شوند: بر اساس تاریخ و، در تاریخ یکسان، ترتیب ثبت. هزینهٔ ثبت‌شده معادل کل هزینهٔ واقعی خودرو نیست. بدون ثبت هزینه یا بدون مسافت مثبت، نرخ نمایش داده نمی‌شود. هزینهٔ صفرِ ثبت‌شده از نبودِ ثبت متمایز است.</p>{% endif %}
+{% if intervals %}
+<div class="scroll" tabindex="0" role="region" aria-label="مسافت بین قرائت‌ها"><table>
+<thead><tr><th scope="col">قرائت شروع</th><th scope="col">قرائت پایان</th><th scope="col">روز تقویمی</th><th scope="col">مسافت (کیلومتر)</th><th scope="col">میانگین (کیلومتر در روز)</th><th scope="col">وضعیت</th>{% if with_costs %}<th scope="col">هزینهٔ ثبت‌شده (تومان)</th><th scope="col">تومان در کیلومتر</th>{% endif %}</tr></thead>
+<tbody>{% for item in intervals %}{% set daily = item.daily %}<tr>
+<td><a href="{{url_for('dashboard', entry_id=item.start_id)}}"><bdi>{{item.start}}</bdi> · <bdi>{{'{:,}'.format(item.start_odo)}}</bdi></a></td>
+<td><a href="{{url_for('dashboard', entry_id=item.end_id)}}"><bdi>{{item.end}}</bdi> · <bdi>{{'{:,}'.format(item.end_odo)}}</bdi></a></td>
+<td><bdi>{{item.days}}</bdi></td><td><bdi>{{'{:,}'.format(item.distance) if item.distance is not none else '—'}}</bdi></td><td><bdi>{{'{:,.2f}'.format(daily) if daily is not none else '—'}}</bdi></td><td>{{item.status}}</td>
+{% if with_costs %}{% set rate = item.cost_per_km %}<td>{% if item.expense_count %}<bdi>{{'{:,}'.format(item.recorded_cost)}}</bdi> ({{item.expense_count}} ثبت){% else %}بدون ثبت هزینه{% endif %}</td><td><bdi>{{'{:,.2f}'.format(rate) if rate is not none else '—'}}</bdi></td>{% endif %}</tr>{% endfor %}</tbody></table></div>
+<form method="post" action="{{url_for('export', kind='mileage-csv')}}"><input type="hidden" name="csrf" value="{{csrf}}">{% if with_costs %}<input type="hidden" name="costs" value="1">{% endif %}{% for key, value in filters.items() %}<input type="hidden" name="{{key}}" value="{{value}}">{% endfor %}<button>دانلود CSV گزارش کارکرد</button></form>
+{% else %}<p>برای تهیهٔ گزارش، دست‌کم دو قرائت فعال کیلومترشمار در این بازه لازم است.</p>{% endif %}
+{% endif %}</section></main></html>'''
+
+
+CONSUMPTION_PAGE = '''<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>روند مصرف سوخت و شارژ</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#eef4f7;color:#162936;line-height:1.8;margin:0}main{max-width:62rem;margin:auto;padding:1rem}section{background:white;border:1px solid #d5e2e9;border-radius:1rem;padding:1rem}button{font:inherit;padding:.45rem .7rem;border:1px solid #667b87;border-radius:.45rem;background:#075e65;color:white;cursor:pointer}.scroll{overflow-x:auto;margin-block:1rem}table{width:100%;border-collapse:collapse}th,td{text-align:start;padding:.35rem .6rem;border-bottom:1px solid #d5e2e9}thead{background:#eef4f7}bdi{white-space:nowrap}
+</style><main><p><a href="{{url_for('dashboard')}}">بازگشت به دفتر خودرو</a></p>
+<section><h1>روند مصرف سوخت و شارژ</h1>
+<nav aria-label="نوع مصرف">{% for key,label in [('fuel','سوخت'),('charge','شارژ')] %}<a href="{{url_for('consumption_report',kind=key)}}"{% if selected == key %} aria-current="page"{% endif %}>{{label}}</a>{{' · ' if not loop.last else ''}}{% endfor %}</nav>
+{% if err %}<p role="alert">نوع مصرف باید سوخت یا شارژ باشد.</p>
+{% else %}
+<p>تا {{limit}} بازهٔ بسته‌شدهٔ اخیر، از جدید به قدیم. هر بازه بین دو نقطهٔ مرجع هم‌نوع است؛ مقدار نقطهٔ شروع حساب نمی‌شود، اما مقدار نقطهٔ پایان و ثبت‌های بینشان حساب می‌شود.</p>
+{% if intervals %}
+<div class="scroll" tabindex="0" role="region" aria-label="بازه‌های مصرف"><table>
+<thead><tr><th scope="col">بازهٔ میلادی</th><th scope="col">مسافت (کیلومتر)</th><th scope="col">مقدار ({{unit}})</th><th scope="col">مصرف ({{unit}} در ۱۰۰ کیلومتر)</th><th scope="col">وضعیت</th></tr></thead>
+<tbody>{% for item in intervals %}<tr><th scope="row"><a href="{{url_for('dashboard', kind=selected, from_day=item.start, to_day=item.end, _anchor='history')}}"><bdi>{{item.start}}</bdi> تا <bdi>{{item.end}}</bdi></a></th>
+{% if item.reason %}<td>—</td><td>—</td><td>—</td><td>{{item.reason}}</td>
+{% else %}<td><bdi>{{'{:,}'.format(item.distance)}}</bdi></td><td><bdi>{{'{:,.3f}'.format(item.amount)}}</bdi></td><td><bdi>{{'{:,.3f}'.format(item.rate)}}</bdi></td><td>قابل محاسبه</td>{% endif %}</tr>{% endfor %}</tbody></table></div>
+<form method="post" action="{{url_for('export',kind='consumption-csv')}}"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="kind" value="{{selected}}"><button>دانلود CSV روند مصرف</button></form>
+{% else %}<p>هنوز بازهٔ بسته‌شده‌ای نیست. دست‌کم دو نقطهٔ مرجع فعال از همین نوع ثبت کن.</p>{% endif %}
+<p>سوابق داخل سطل و بازهٔ جاریِ بدون نقطهٔ پایان نمایش داده نمی‌شوند. اگر سوخت‌گیری یا شارژی ثبت نشده باشد، برآورد ممکن است کمتر از مقدار واقعی باشد.</p>
+{% endif %}</section></main></html>'''
+
+
+ANNUAL_PAGE = '''<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>گزارش سالانهٔ هزینه‌ها</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#eef4f7;color:#162936;line-height:1.8;margin:0}main{max-width:65rem;margin:auto;padding:1rem}section{background:white;border:1px solid #d5e2e9;border-radius:1rem;padding:1rem}input,button{font:inherit;padding:.4rem;border:1px solid #667b87;border-radius:.45rem}input{width:6rem}button{background:#075e65;color:white;cursor:pointer}.table-wrap{overflow-x:auto;margin-block:1rem}table{width:100%;border-collapse:collapse;text-align:start;white-space:nowrap}th,td{text-align:start;padding:.4rem .7rem;border-bottom:1px solid #d5e2e9}thead,tfoot{background:#eef4f7}bdi{font-variant-numeric:tabular-nums}.alert{background:#fff0df;padding:.6rem}
+</style><main><p><a href="{{url_for('dashboard', _anchor='reminders')}}">بازگشت به دفتر خودرو</a></p>
+<section><h1>گزارش سالانهٔ هزینه‌ها</h1>
+<form method="get" action="{{url_for('annual_report')}}">
+<label>سال میلادی <input dir="ltr" name="year" required maxlength="4" inputmode="numeric" value="{{year_input}}"></label>
+<button>نمایش گزارش</button></form>
+{% if err %}<p class="alert" role="alert">{{err}}</p><p><a href="{{url_for('annual_report')}}">نمایش سال جاری</a></p>
+{% else %}
+<nav aria-label="انتخاب سال">
+{% if year > 1 %}<a rel="prev" href="{{url_for('annual_report', year='%04d'|format(year-1))}}">سال قبل</a> · {% endif %}
+<bdi>{{year_input}}</bdi>{% if year < current_year %} · <a rel="next" href="{{url_for('annual_report', year='%04d'|format(year+1))}}">سال بعد</a> · <a href="{{url_for('annual_report')}}">سال جاری</a>{% endif %}</nav>
+{% if year > 1 %}<p>{% if comparison %}<a href="{{url_for('annual_report', year=year_input)}}">پنهان‌کردن مقایسه</a>{% else %}<a href="{{url_for('annual_report', year=year_input, compare=1, _anchor='comparison')}}">مقایسه با سال قبل</a>{% endif %}</p>{% endif %}
+{% if comparison %}<section id="comparison"><h2>مقایسه با سال قبل</h2>
+<p>{% if year == current_year %}از آغاز هر سال تا همان ماه و روز میلادی (<bdi>{{cutoff}}</bdi>).{% else %}مقایسهٔ دو سال کامل میلادی.{% endif %} اختلاف برابر است با هزینهٔ سال انتخابی منهای هزینهٔ سال قبل؛ مبالغ ثبت‌شده به تومان‌اند و بابت تورم تعدیل نشده‌اند.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="مقایسهٔ هزینه‌های دو سال"><table>
+<thead><tr><th scope="col">دسته</th><th scope="col"><bdi>{{year_input}}</bdi></th><th scope="col"><bdi>{{'%04d'|format(year-1)}}</bdi></th><th scope="col">اختلاف</th></tr></thead>
+<tbody>{% for label, now, before, delta in comparison %}<tr><th scope="row">{{label}}</th><td><bdi>{{'{:,}'.format(now)}}</bdi></td><td><bdi>{{'{:,}'.format(before)}}</bdi></td><td><bdi>{{'{:+,}'.format(delta) if delta else '0'}}</bdi></td></tr>{% endfor %}</tbody></table></div></section>{% endif %}
+<p>جمع هزینهٔ سال: <strong><bdi>{{'{:,}'.format(totals[-1])}}</bdi> تومان</strong> · {{totals[0]}} ثبت هزینه</p>
+{% if not totals[0] %}<p>در این سال هیچ ثبت هزینهٔ فعالی وجود ندارد.</p>{% endif %}
+<p>مبالغ به تومان‌اند. قرائت مستقل کیلومترشمار و سوابق سطل بازیافت در این گزارش شمرده نمی‌شوند. با انتخاب ماه، همهٔ سوابق فعال آن ماه را در دفتر می‌بینی.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="ریز هزینه‌ها به تفکیک ماه">
+<table><thead><tr><th scope="col">ماه میلادی</th>{% for label in columns %}<th scope="col">{{label}}</th>{% endfor %}</tr></thead>
+<tbody>{% for month, metrics in months.items() %}<tr><th scope="row"><a href="{{url_for('dashboard', month=month, _anchor='history')}}"><bdi>{{month}}</bdi></a></th>{% for value in metrics %}<td><bdi>{{'{:,}'.format(value)}}</bdi></td>{% endfor %}</tr>{% endfor %}</tbody>
+<tfoot><tr><th scope="row">جمع سال</th>{% for value in totals %}<td><bdi>{{'{:,}'.format(value)}}</bdi></td>{% endfor %}</tr></tfoot></table></div>
+<form method="post" action="{{url_for('export', kind='annual-csv')}}"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="year" value="{{year_input}}"><button>دانلود CSV گزارش سالانه</button></form>
+{% endif %}</section></main></html>'''
+
+
+DASHBOARD_STYLE = '''<style>
+*{box-sizing:border-box}body{font-family:system-ui,sans-serif;background:#eef4f7;color:#162936;line-height:1.8;margin:0}main{max-width:65rem;margin:auto;padding:1rem}section{background:#fff;border:1px solid #d5e2e9;border-radius:1rem;padding:1rem;margin-block:1rem}h1,h2{margin:.2rem 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:.65rem}label{display:block}input,select,button{font:inherit;padding:.45rem;border-radius:.45rem;border:1px solid #667b87}input,select{width:100%;background:white}button{background:#075e65;color:white;margin-top:.7rem;cursor:pointer}.alert{background:#fff0df;padding:.6rem}.muted{color:#475c6a}li{margin:.35rem 0}ul{padding-inline-start:1.5rem}bdi{font-variant-numeric:tabular-nums}
+.reminder-status{display:inline-block;padding:0 .45rem;border-radius:.35rem;background:#edf3f6;color:#162936}.reminder-status[data-priority="0"]{background:#fce0de;color:#781c17}.reminder-status[data-priority="1"]{background:#fff0ce;color:#5e3a00}
+.hero{background:#12343c;color:#fff;border-radius:1rem;padding:1rem 1.2rem}.hero p{margin:.2rem 0}.actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-block:1rem}.actions a{display:block;background:#fff;border:1px solid #b9cbd2;border-radius:.6rem;padding:.35rem .7rem;color:#124b52}.actions a[aria-current=page],.actions a.primary{background:#075e65;color:#fff;border-color:#075e65}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #9a4600;outline-offset:2px}.recent{list-style:none;padding:0;margin-bottom:0}.recent li{margin:0;padding:.65rem;border:1px solid #d5e2e9;border-radius:.65rem;overflow-wrap:anywhere}.recent p{margin:.3rem 0}.badge{display:inline-block;background:#e7f4f1;color:#134a44;padding:0 .4rem;border-radius:.3rem}.success{background:#dff4e6;color:#184d30;padding:.7rem;border-radius:.6rem}
+</style>'''
+
+CARD_TEMPLATE = '''{% macro record_cards(rows, kinds, odo_kind, edit_args) %}
+<ul class="grid recent">{% for r in rows %}<li data-record="{{r.id}}"><span class="badge">{{kinds[r.kind]}}</span> · <bdi>{{r.day}}</bdi>
+{% if r.kind != odo_kind %}<p><strong>{{r.title}}</strong><br><bdi>{{'{:,}'.format(r.cost)}}</bdi> تومان</p>{% endif %}
+<p><bdi>{{'{:,}'.format(r.odo)}}</bdi> کیلومتر</p><a href="{{url_for('dashboard',entry_id=r.id,**edit_args)}}" aria-label="ویرایش {{r.title}}">ویرایش</a></li>{% endfor %}</ul>
+{% endmacro %}'''
+
+QUICK_HISTORY_PAGE = '''<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>مرور سریع سوابق · دفتر خودرو</title>
+{% include 'dashboard-style.html' %}{% from 'cards.html' import record_cards %}
+<main><header class="hero"><h1>مرور سریع سوابق</h1><p>نسخهٔ ۰٫۲۲ · یک خودرو · مبالغ به تومان · تاریخ‌ها میلادی</p></header>
+<nav class="actions" aria-label="بخش‌های دفتر خودرو"><a href="{{url_for('quick_view')}}">ثبت در نمای سریع</a><a href="{{url_for('dashboard',_anchor='history')}}">جست‌وجوی کامل و خروجی</a><a href="{{url_for('trash')}}">سطل بازیافت</a></nav>
+<div id="feedback">{% for message in get_flashed_messages(category_filter=['message']) %}<p class="success" role="status">{{message}}</p>{% endfor %}</div>
+<section aria-labelledby="dates"><h2 id="dates">فیلتر تاریخ انجام</h2>
+<form method="get" action="{{url_for('quick_history',_anchor='cards')}}"><div class="grid">
+<label>از تاریخ میلادی <input type="date" name="from_day" value="{{filters.get('from_day','')[:10]}}"></label>
+<label>تا تاریخ میلادی <input type="date" name="to_day" value="{{filters.get('to_day','')[:10]}}"></label>
+</div><p class="muted">هر دو تاریخ اختیاری‌اند و روزهای ابتدا و انتها هم حساب می‌شوند.</p>
+<button>نمایش سوابق</button> {% if filters %}<a href="{{url_for('quick_history',_anchor='cards')}}">پاک کردن فیلتر</a>{% endif %}</form></section>
+<section aria-labelledby="cards"><h2 id="cards">سوابق فعال</h2>
+{% if error %}<p class="alert" role="alert">{{error}}</p>{% elif rows %}{{record_cards(rows,kinds,odo_kind,edit_args)}}
+{% elif cursor %}<p>در این صفحه سابقه‌ای نیست؛ ممکن است سوابق جابه‌جا شده باشند.</p>
+{% else %}<p>{{'در این بازه سابقه‌ای پیدا نشد.' if filters else 'هنوز سابقه‌ای ثبت نشده است.'}}</p>{% endif %}
+{% if cursor or older or newer or error %}<nav class="actions" aria-label="صفحه‌بندی سوابق">
+{% if newer %}<a rel="prev" href="{{newer}}">سوابق جدیدتر</a>{% endif %}
+{% if older %}<a rel="next" href="{{older}}">سوابق قدیمی‌تر</a>{% endif %}
+{% if cursor or error %}<a href="{{url_for('quick_history',_anchor='cards',**(filters if not error else {}))}}">تازه‌ترین سوابق</a>{% endif %}</nav>{% endif %}
+</section></main></html>'''
+
+PAGE = '''<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>دفتر خودرو</title>
+{% include 'dashboard-style.html' %}{% from 'cards.html' import record_cards %}
+<main><header class="hero"><h1>{{'نمای سریع دفتر خودرو' if quick else 'دفتر خودرو'}}</h1><p>نسخهٔ ۰٫۲۲ · یک خودرو · مبالغ به تومان · تاریخ‌ها میلادی</p></header>
+{% if not editing %}<nav class="actions" aria-label="بخش‌های دفتر خودرو"><a href="{{url_for('quick_view')}}"{% if quick %} aria-current="page"{% else %} class="primary"{% endif %}>نمای سریع</a><a href="{{url_for('quick_history')}}">مرور سریع سوابق</a>{% if quick %}<a href="{{url_for('dashboard', _anchor='history')}}">همهٔ سوابق و جست‌وجو</a><a href="{{url_for('dashboard', _anchor='reminders')}}">یادآوری‌های سرویس</a>{% elif reminders %}<a href="#reminders">رفتن به یادآوری‌های سرویس</a>{% endif %}<a href="{{url_for('annual_report')}}">گزارش سالانهٔ هزینه‌ها</a><a href="{{url_for('consumption_report')}}">روند مصرف سوخت و شارژ</a><a href="{{url_for('mileage_report')}}">گزارش کارکرد خودرو</a><a href="{{url_for('mileage_report', costs='1')}}">هزینه به‌ازای هر کیلومتر</a></nav>{% endif %}
+{% if quick %}<div id="feedback">{% for message in get_flashed_messages(category_filter=['message']) %}<p class="success" role="status">{{message}}</p>{% endfor %}</div><p class="muted">برای ثبت روزمره و مرور آخرین سوابق؛ گزارش‌ها فقط وقتی بازشان کنی محاسبه می‌شوند.</p>{% endif %}
+{% if err %}<p class="alert" role="alert">{{err}}</p>{% endif %}
+{% set save = values.get('action') == 'save' %}{% set trip = values.get('action') == 'trip' %}
+{% set reading_edit = editing and editing.kind == odo_kind %}
+{% set reading_input = reading_edit or (not editing and save and values.get('kind') == odo_kind) %}
+{% if not editing or reading_edit %}
+<section id="odometer"><h2>{{'ویرایش قرائت کیلومترشمار' if reading_edit else 'ثبت سریع کیلومتر خودرو'}}</h2>
+{% if not quick %}{% for message in get_flashed_messages(category_filter=['message']) %}<p role="status">{{message}}</p>{% endfor %}{% endif %}
+{% if quick %}<p>فقط عدد روی کیلومترشمار را وارد کن؛ این ثبت هزینه‌ای ندارد.</p>{% elif not editing %}<p>فقط عدد روی کیلومترشمار را وارد کن؛ این ثبت هزینه‌ای ندارد. یادآوری‌ها بر اساس بیشترین کیلومتر فعال (<bdi>{{odo}}</bdi>) بررسی می‌شوند.</p>{% endif %}
+<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="save"><input type="hidden" name="kind" value="{{odo_kind}}"><div class="grid">
+<label>تاریخ قرائت<input type="date" name="day" required value="{{values.get('day',today) if reading_input else today}}"></label>
+<label>عدد کیلومترشمار<input name="odo" inputmode="numeric" required maxlength="12" value="{{values.get('odo','') if reading_input else ''}}"></label>
+</div><button>{{'ذخیرهٔ تغییرات' if reading_edit else 'ثبت کیلومتر'}}</button> {% if reading_edit %}<a href="{{cancel_edit}}">لغو ویرایش</a>{% endif %}</form></section>
+{% endif %}
+{% if not reading_edit %}
+{% set save = save and not reading_input %}
+<section><h2>{{'ویرایش سابقه' if editing else 'ثبت سرویس یا هزینه'}}</h2><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="save"><div class="grid">
+<label>نوع<select name="kind">{% for k,n in expense_kinds.items() %}<option value="{{k}}" {% if save and values.get('kind')==k %}selected{% endif %}>{{n}}</option>{% endfor %}</select></label>
+<label>شرح<input name="title" required maxlength="100" value="{{values.get('title','') if save else ''}}"></label>
+<label>تاریخ انجام<input type="date" name="day" required value="{{values.get('day',today) if save else today}}"></label>
+<label>هزینه (تومان)<input name="cost" inputmode="numeric" required value="{{values.get('cost','') if save else ''}}"></label>
+<label>کیلومتر خودرو<input name="odo" inputmode="numeric" required value="{{values.get('odo','') if save else ''}}"></label>
+<label>لیتر یا کیلووات‌ساعت (اختیاری)<input name="amount" inputmode="decimal" value="{{values.get('amount','') if save else ''}}"></label>
+<label>تاریخ سرویس بعدی (اختیاری)<input type="date" name="due_day" value="{{values.get('due_day','') if save else ''}}"></label>
+<label>کیلومتر سرویس بعدی (اختیاری)<input name="due_odo" inputmode="numeric" value="{{values.get('due_odo','') if save else ''}}"></label>
+</div><label><input style="width:auto" type="checkbox" name="reference" value="1" {% if save and values.get('reference') in (1, '1') %}checked{% endif %}> نقطهٔ مرجع مصرف (باک پر یا شارژ تا درصد ثابت)</label>
+<p class="muted">برای سوخت، فقط پس از پر شدن باک علامت بزن. برای شارژ، فقط وقتی به همان درصد مرجعِ دفعهٔ قبل رسیده‌ای؛ لازم نیست ۱۰۰٪ باشد. دفعات بین دو نقطه را هم با مقدارشان ثبت کن.</p>
+<button>{{'ذخیرهٔ تغییرات' if editing else 'ثبت در دفتر'}}</button> {% if editing %}<a href="{{cancel_edit}}">لغو ویرایش</a>{% endif %}</form></section>
+{% endif %}
+{% if editing %}<section><details><summary>انتقال به سطل بازیافت</summary><p>این سابقه از گزارش‌ها، یادآوری‌ها و پایش مصرف کنار گذاشته می‌شود، اما می‌توانی آن را بازیابی کنی. تغییرات ذخیره‌نشده اعمال نمی‌شوند.</p>
+<form method="post" action="{{url_for('move_to_trash', entry_id=editing.id)}}"><input type="hidden" name="csrf" value="{{csrf}}"><button>تأیید انتقال «{{editing.title}}» به سطل</button></form></details></section>{% endif %}
+{% if quick %}
+<section aria-labelledby="recent-heading"><h2 id="recent-heading">آخرین سوابق</h2>
+{% if rows %}{{record_cards(rows,kinds,odo_kind,dict(from_quick=1))}}{% else %}<p>هنوز سابقه‌ای ثبت نشده است.</p>{% endif %}
+<p><a href="{{url_for('quick_history')}}">مرور سریع همهٔ سوابق</a> · <a href="{{url_for('trash')}}">سطل بازیافت</a> · <a href="{{url_for('dashboard', _anchor='exports')}}">خروجی و پشتیبان</a></p></section>
+{% elif not editing %}
+<section id="reminders"><h2>گزارش و یادآوری</h2><p>جمع هزینه‌ها: <bdi>{{'{:,}'.format(total)}}</bdi> تومان · بیشترین کیلومتر ثبت‌شده: <bdi>{{odo}}</bdi></p>
+<p>سوخت ثبت‌شده: <bdi>{{fuel}}</bdi> لیتر · شارژ ثبت‌شده: <bdi>{{energy}}</bdi> کیلووات‌ساعت</p>
+{% for message in get_flashed_messages(category_filter=['renewal']) %}<p role="status">{{message}}</p>{% endfor %}
+<p class="muted">یادآوری فقط در همین صفحه نمایش داده می‌شود. اگر {{soon_days}} روز یا {{soon_km}} کیلومتر (یا کمتر) تا یکی از موعدها مانده باشد، سرویس «نزدیک به موعد» است؛ موارد سررسیدشده بالاترند.</p>
+<ul>{% for r,priority,days,km in reminders %}
+<li>{{r.title}} — <strong class="reminder-status" data-priority="{{priority}}">{{reminder_labels[priority]}}</strong>
+{% if days is not none %} · <bdi>{{r.due_day}}</bdi> ({% if days > 0 %}{{'{:,}'.format(days)}} روز مانده{% elif days == 0 %}امروز{% else %}{{'{:,}'.format(-days)}} روز گذشته{% endif %}){% endif %}
+{% if km is not none %} · {{r.due_odo}} کیلومتر ({% if km > 0 %}{{'{:,}'.format(km)}} کیلومتر مانده{% elif km == 0 %}به کیلومتر موعد رسیده{% else %}{{'{:,}'.format(-km)}} کیلومتر گذشته{% endif %}){% endif %}
+ · <a href="{{url_for('renew_service', entry_id=r.id)}}" aria-label="ثبت انجام سرویس: {{r.title}}">ثبت انجام سرویس</a></li>
+{% else %}<li>یادآوری ثبت نشده است.</li>{% endfor %}</ul>
+<details><summary>گزارش ماهانهٔ هزینه‌ها (۶ ماه میلادی اخیر)</summary>
+<p class="muted">گزارش ماهانه مستقل از فیلترهای سوابق است؛ برای دیدن سوابق یک ماه، آن را انتخاب کن.</p>
+<table><thead><tr><th scope="col">ماه میلادی</th><th scope="col">تعداد ثبت</th><th scope="col">هزینه (تومان)</th></tr></thead><tbody>
+{% for key, (count, cost) in monthly.items() %}<tr><th scope="row"><a href="{{url_for('dashboard', month=key, _anchor='history')}}"><bdi>{{key}}</bdi></a></th><td>{{count}}</td><td><bdi>{{'{:,}'.format(cost)}}</bdi></td></tr>{% endfor %}
+</tbody></table></details>
+<h3 id="history">سوابق</h3>
+<p><a href="{{url_for('trash')}}">سطل بازیافت</a></p>
+<form method="get" action="{{url_for('dashboard', _anchor='history')}}"><div class="grid">
+<label>جست‌وجو در شرح<input name="q" maxlength="100" value="{{query}}"></label>
+<label>نوع ثبت<select name="kind"><option value="">همه</option>{% for k,n in kinds.items() %}<option value="{{k}}" {% if kind_filter==k %}selected{% endif %}>{{n}}</option>{% endfor %}</select></label>
+<label>ماه میلادی (اختیاری)<input name="month" maxlength="7" placeholder="YYYY-MM" value="{{month}}" dir="ltr"></label>
+<label>از تاریخ میلادی (اختیاری)<input type="date" name="from_day" value="{{from_day}}" aria-describedby="date-range-help"></label>
+<label>تا تاریخ میلادی (اختیاری)<input type="date" name="to_day" value="{{to_day}}" aria-describedby="date-range-help"></label>
+</div><p class="muted" id="date-range-help">روز شروع و پایان هم حساب می‌شوند. می‌تونی فقط یکی از دو تاریخ را وارد کنی. اگر ماه را هم انتخاب کنی، فقط سوابق مشترک ماه و بازه نمایش داده می‌شوند.</p>
+<button>نمایش نتایج</button> {% if filtered %}<a href="{{url_for('dashboard', _anchor='history')}}">پاک کردن فیلترها</a>{% endif %}</form>
+{% if filter_error %}<p class="alert" role="alert">{{filter_error}}</p>{% else %}
+{% if filtered %}<p>نتیجه: {{match_count}} سابقه · جمع هزینهٔ نتایج: <bdi>{{'{:,}'.format(subtotal)}}</bdi> تومان</p>{% endif %}
+{% if match_count %}{% if category_expenses.values() | selectattr('0') | list %}<details><summary>ریز هزینه‌ها به تفکیک نوع — {{'همهٔ نتایج فیلترشده' if filtered else 'همهٔ سوابق'}}</summary>
+<ul>{% for kind, (count, cost) in category_expenses.items() if count %}<li>{{kinds[kind]}}: {{count}} ثبت · <bdi>{{'{:,}'.format(cost)}}</bdi> تومان</li>{% endfor %}</ul></details>{% endif %}
+{% if filtered %}<form method="post" action="{{url_for('export', kind='filtered-csv')}}"><input type="hidden" name="csrf" value="{{csrf}}">
+{% for key, value in page_filters.items() %}<input type="hidden" name="{{key}}" value="{{value}}">{% endfor %}
+<button>دانلود CSV همهٔ نتایج فیلترشده</button></form>{% endif %}{% endif %}
+<ul>{% for r in rows %}<li><bdi>{{r.day}}</bdi> · {{kinds[r.kind]}}{% if r.kind != odo_kind %} · {{r.title}} · {{r.cost}} تومان{% endif %} · {{r.odo}} کیلومتر{% if r.amount %} · <bdi>{{r.amount}}</bdi> {{'لیتر' if r.kind=='fuel' else 'کیلووات‌ساعت'}}{% endif %} · <a href="{{url_for('dashboard',entry_id=r.id)}}" aria-label="ویرایش {{r.title}}">ویرایش</a></li>{% else %}<li>{{'سابقه‌ای مطابق فیلترها پیدا نشد.' if filtered else 'هنوز سابقه‌ای ثبت نشده است.'}}</li>{% endfor %}</ul>
+{% if page_count > 1 %}<nav aria-label="صفحه‌بندی سوابق">
+{% if page > 1 %}<a rel="prev" href="{{url_for('dashboard', page=page-1, _anchor='history', **page_filters)}}">صفحهٔ قبلی</a> · {% endif %}
+<span>صفحهٔ {{page}} از {{page_count}}</span>
+{% if page < page_count %} · <a rel="next" href="{{url_for('dashboard', page=page+1, _anchor='history', **page_filters)}}">صفحهٔ بعدی</a>{% endif %}
+</nav>{% endif %}{% endif %}</section>
+<section><h2>پایش مصرف خودرو</h2>
+<p class="muted">برآورد بر اساس آخرین بازهٔ بسته‌شده، مستقل از فیلتر سوابق. سوخت و برق جدا محاسبه می‌شوند.</p>
+<ul>{% for kind, label, unit in [('fuel', 'سوخت', 'لیتر'), ('charge', 'برق ثبت‌شدهٔ شارژ', 'کیلووات‌ساعت')] %}
+{% set interval = consumption.get(kind) %}
+<li>{{label}}: {% if interval and not interval.reason %}<strong><bdi>{{'{:,.3f}'.format(interval.rate)}}</bdi> {{unit}} در ۱۰۰ کیلومتر</strong> · مسافت <bdi>{{interval.distance}}</bdi> کیلومتر · از <bdi>{{interval.start}}</bdi> تا <bdi>{{interval.end}}</bdi>
+{% elif interval %}بازهٔ آخر قابل محاسبه نیست؛ {{interval.reason}}
+{% else %}برای محاسبه، دو نقطهٔ مرجع لازم است.{% endif %}</li>{% endfor %}</ul>
+<p>اگر یکی از دفعات سوخت‌گیری یا شارژ ثبت نشود، برآورد ممکن است کمتر از واقعیت باشد. برق اندازه‌گیری‌شده در شارژر ممکن است تلفات شارژ را هم شامل شود.</p>
+<details><summary>چطور مصرف را کمتر کنیم؟</summary><p>شتاب‌گیری و ترمزگیری نرم، تنظیم باد لاستیک سرد طبق برچسب خودرو، و برداشتن بار یا باربند غیرضروری می‌توانند کمک کنند. برای مقایسهٔ منصفانه، مسیر و شرایط مشابه را مقایسه کن و دستور سازنده را در اولویت بگذار.</p></details></section>
+<section id="exports"><h2>خروجی و نسخهٔ پشتیبان</h2><p>CSV فقط سوابق فعال را شامل می‌شود؛ پشتیبان SQLite سوابق فعال و سطل بازیافت را نگه می‌دارد.</p>
+<form method="post" action="{{url_for('export',kind='csv')}}"><input type="hidden" name="csrf" value="{{csrf}}"><button>دانلود گزارش کامل CSV</button></form>
+<form method="post" action="{{url_for('export',kind='backup')}}"><input type="hidden" name="csrf" value="{{csrf}}"><button>دانلود نسخهٔ پشتیبان</button></form>
+<p class="muted">برای بررسی یا بازیابی پشتیبان در یک فایل جدا، بخش «بررسی و بازیابی پشتیبان» راهنمای فارسی را ببین. مرورگر فایل پشتیبان را بارگذاری نمی‌کند.</p></section>
+<section><h2>ماشین‌حساب سفر</h2><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="trip"><div class="grid">
+<label>نوع مصرف<select name="unit"><option value="fuel">سوخت (لیتر)</option><option value="charge" {% if trip and values.get('unit')=='charge' %}selected{% endif %}>برق (کیلووات‌ساعت)</option></select></label>
+<label>مسافت (کیلومتر)<input name="distance" inputmode="decimal" required value="{{values.get('distance','') if trip else ''}}"></label>
+<label>مصرف در هر ۱۰۰ کیلومتر<input name="rate" inputmode="decimal" required value="{{values.get('rate','') if trip else ''}}"></label>
+<label>قیمت هر لیتر یا کیلووات‌ساعت (تومان)<input name="price" inputmode="decimal" required value="{{values.get('price','') if trip else ''}}"></label>
+</div><button>محاسبه</button></form>{% if result %}<p role="status">{{result}}</p>{% endif %}</section>
+<section><h2>دیاگ — {{'فقط خواندنی' if diag_enabled else 'نمایشی'}}</h2>
+{% if diag_enabled %}<p>فقط وقتی خودرو پارک است استفاده کن. هر بار فشردن دکمه یک نمونه می‌خواند.</p>
+<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="diag"><button>خواندن از خودرو</button></form>
+{% if diag_error %}<p role="alert" class="alert">{{diag_error}}</p>{% endif %}
+{% if diag %}<p role="status">دور موتور: {{'%.0f دور بر دقیقه'|format(diag.rpm) if diag.rpm is not none else 'ناموجود'}} · دمای مایع خنک‌کننده: {{'%.1f درجهٔ سانتی‌گراد'|format(diag.coolant_c) if diag.coolant_c is not none else 'ناموجود'}}</p>{% endif %}
+{% else %}<p>این اعداد ساختگی‌اند و از خودرو خوانده نشده‌اند.</p><p>دور موتور: ۸۰۰ دور بر دقیقه · دمای مایع خنک‌کننده: ۹۰ درجهٔ سانتی‌گراد</p>{% endif %}</section>
+{% endif %}</main></html>'''
+
+
+RENEW_PAGE = '''<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>ثبت انجام سرویس · دفتر خودرو</title>
+<style>body{font-family:system-ui,sans-serif;color:#162936;background:#eef4f7;line-height:1.8;margin:0}main{max-width:36rem;margin:auto;padding:1rem}label{display:block;margin:.5rem 0}input,button{font:inherit;padding:.4rem}input{display:block;box-sizing:border-box;width:100%;max-width:20rem}button{background:#075e65;color:white;border:0;border-radius:.4rem;cursor:pointer}.alert{background:#fff0df;padding:.6rem}</style>
+<main><h1>ثبت انجام سرویس</h1>
+{% if conflict %}<p class="alert" role="alert">برای این سرویس سابقهٔ جدیدتری وجود دارد. چیزی ثبت نشد؛ به یادآوری‌ها برگرد و آخرین وضعیت را بررسی کن.</p>
+{% else %}
+<h2>{{previous.title}}</h2><p>سرویس قبلی: <bdi>{{previous.day}}</bdi> در <bdi>{{previous.odo}}</bdi> کیلومتر</p>
+<p>این فرم یک سابقهٔ جدید می‌سازد و سرویس قبلی را تغییر نمی‌دهد. برای ساخت یادآوری بعدی، تاریخ، کیلومتر یا هر دو را وارد کن. اگر هر دو خالی بمانند، برای این سرویس یادآوری فعالی نمی‌ماند.</p>
+{% if err %}<p class="alert" role="alert">{{err}}</p>{% endif %}
+<form method="post"><input type="hidden" name="csrf" value="{{csrf}}">
+<label>تاریخ انجام<input type="date" name="day" min="{{previous.day}}" max="{{today}}" value="{{values.get('day','')}}" required></label>
+<label>کیلومتر هنگام سرویس<input name="odo" inputmode="numeric" maxlength="12" value="{{values.get('odo','')}}" required></label>
+<label>هزینه (تومان)<input name="cost" inputmode="numeric" maxlength="12" value="{{values.get('cost','')}}" required></label>
+<label>تاریخ سرویس بعدی (اختیاری)<input type="date" name="due_day" value="{{values.get('due_day','')}}"></label>
+<label>کیلومتر سرویس بعدی (اختیاری)<input name="due_odo" inputmode="numeric" maxlength="12" value="{{values.get('due_odo','')}}"></label>
+<button>ذخیرهٔ سرویس جدید</button></form>{% endif %}
+<p><a href="{{url_for('dashboard', _anchor='reminders')}}">بازگشت به یادآوری‌ها</a></p></main></html>'''
+
+
+TRASH_PAGE = '''<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>سطل بازیافت · دفتر خودرو</title>
+<style>body{font-family:system-ui,sans-serif;color:#162936;background:#eef4f7;line-height:1.8;margin:0}main{max-width:60rem;margin:auto;padding:1rem}li{margin-block:.75rem}form{display:inline-block}button{font:inherit;padding:.35rem .7rem;cursor:pointer}</style>
+<main><h1>سطل بازیافت</h1>
+<p><a href="{{url_for('dashboard', _anchor='history')}}">بازگشت به سوابق</a></p>
+<p>سوابق اینجا خودکار حذف نمی‌شوند. با بازیابی، سابقه دوباره در سوابق و محاسبات مرتبط دیده می‌شود.</p>
+{% for message in get_flashed_messages() %}<p role="status">{{message}}</p>{% endfor %}
+<ul>{% for r in rows %}<li><bdi>{{r.day}}</bdi> · {{kinds[r.kind]}}{% if r.kind != odo_kind %} · {{r.title}} · {{r.cost}} تومان{% endif %} · {{r.odo}} کیلومتر
+<form method="post" action="{{url_for('restore_from_trash', entry_id=r.id, page=page)}}"><input type="hidden" name="csrf" value="{{csrf}}"><button aria-label="بازیابی {{r.title}}">بازیابی</button></form></li>
+{% else %}<li>سطل بازیافت خالی است.</li>{% endfor %}</ul>
+{% if page_count > 1 %}<nav aria-label="صفحه‌بندی سطل بازیافت">
+{% if page > 1 %}<a rel="prev" href="{{url_for('trash', page=page-1)}}">صفحهٔ قبلی</a> · {% endif %}
+صفحهٔ {{page}} از {{page_count}}
+{% if page < page_count %} · <a rel="next" href="{{url_for('trash', page=page+1)}}">صفحهٔ بعدی</a>{% endif %}
+</nav>{% endif %}</main></html>'''
+
+
+if __name__ == '__main__':
+    create_app().run(host='127.0.0.1', port=8000)
